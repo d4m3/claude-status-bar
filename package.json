@@ -1,0 +1,77 @@
+{
+  "name": "claude-usage-bar",
+  "displayName": "Claude Code Usage Bar",
+  "description": "Shows Claude Code model, context %, session limit, weekly limit, and current workspace in the VS Code status bar",
+  "version": "1.0.0",
+  "publisher": "forbes-digital-solutions",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "icon": "icon.png",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "claudeUsageBar.refresh",
+        "title": "Claude Usage: Refresh Now"
+      },
+      {
+        "command": "claudeUsageBar.openDashboard",
+        "title": "Claude Usage: Open Dashboard"
+      }
+    ],
+    "configuration": {
+      "title": "Claude Usage Bar",
+      "properties": {
+        "claudeUsageBar.refreshInterval": {
+          "type": "number",
+          "default": 60,
+          "description": "How often to refresh usage data (seconds). Min 30."
+        },
+        "claudeUsageBar.credentialsPath": {
+          "type": "string",
+          "default": "",
+          "description": "Override path to ~/.claude/.credentials.json (leave blank for auto-detect)"
+        },
+        "claudeUsageBar.showInStatusBar": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the usage pill in the status bar"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "vsce package --no-dependencies",
+    "vscode:prepublish": "npm run compile"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.3.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/d4m3/claude-usage-bar"
+  },
+  "license": "MIT",
+  "bugs": {
+    "url": "https://github.com/d4m3/claude-usage-bar/issues"
+  },
+  "homepage": "https://github.com/d4m3/claude-usage-bar#readme",
+  "keywords": [
+    "claude",
+    "anthropic",
+    "claude-code",
+    "usage",
+    "status-bar"
+  ]
+}
