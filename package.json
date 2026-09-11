@@ -43,6 +43,20 @@
           "type": "boolean",
           "default": true,
           "description": "Show the usage pill in the status bar"
+        },
+        "claudeUsageBar.warnThreshold": {
+          "type": "number",
+          "default": 70,
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Usage percentage (0-100) at which the status bar turns yellow"
+        },
+        "claudeUsageBar.dangerThreshold": {
+          "type": "number",
+          "default": 90,
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Usage percentage (0-100) at which the status bar turns red and a one-time warning notification is shown"
         }
       }
     }

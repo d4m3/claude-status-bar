@@ -4,6 +4,7 @@ import * as os from "os";
 import * as path from "path";
 import * as https from "https";
 import * as child_process from "child_process";
+import * as crypto from "crypto";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -29,6 +30,7 @@ interface UsageResponse {
 interface ParsedUsage {
   session: WindowUsage | null;
   weekly: WindowUsage | null;
+  weeklyOpus: WindowUsage | null;
   model: string;
   fetchedAt: Date;
 }
@@ -154,6 +156,12 @@ function formatModelName(raw: string): string {
   return raw.replace(/^claude-/, "").replace(/-\d{8}$/, "");
 }
 
+class UsageFetchError extends Error {
+  constructor(message: string, public readonly statusCode?: number) {
+    super(message);
+  }
+}
+
 function fetchUsage(token: string): Promise<UsageResponse> {
   return new Promise((resolve, reject) => {
     const options: https.RequestOptions = {
@@ -180,7 +188,12 @@ function fetchUsage(token: string): Promise<UsageResponse> {
             reject(new Error("Failed to parse usage response"));
           }
         } else {
-          reject(new Error(`HTTP ${res.statusCode}: ${data.slice(0, 120)}`));
+          reject(
+            new UsageFetchError(
+              `HTTP ${res.statusCode}: ${data.slice(0, 120)}`,
+              res.statusCode
+            )
+          );
         }
       });
     });
@@ -241,41 +254,93 @@ let refreshTimer: NodeJS.Timeout | undefined;
 let lastUsage: ParsedUsage | null = null;
 let errorMessage: string | null = null;
 let webviewPanel: vscode.WebviewPanel | undefined;
+let isRefreshing = false;
+let notifiedDanger = false; // avoid re-notifying every 60s while parked above the danger threshold
+
+function getThresholds(): { warn: number; danger: number } {
+  const config = vscode.workspace.getConfiguration("claudeUsageBar");
+  const warn = clampPct(config.get<number>("warnThreshold"), 70);
+  const danger = clampPct(config.get<number>("dangerThreshold"), 90);
+  return { warn, danger };
+}
+
+function clampPct(value: number | undefined, fallback: number): number {
+  if (typeof value !== "number" || Number.isNaN(value)) {
+    return fallback;
+  }
+  return Math.min(100, Math.max(0, value));
+}
 
 // ─── Core refresh logic ───────────────────────────────────────────────────────
 
 async function refresh(context: vscode.ExtensionContext): Promise<void> {
-  const config = vscode.workspace.getConfiguration("claudeUsageBar");
-  const credPathOverride: string = config.get("credentialsPath") || "";
-
-  const token = getToken(credPathOverride);
-
-  if (!token) {
-    errorMessage =
-      "No Claude Code credentials found. Make sure you're logged in (`claude login`).";
-    updateStatusBar(null);
-    updateWebview(null);
+  if (isRefreshing) {
     return;
   }
+  isRefreshing = true;
 
   try {
-    const raw = await fetchUsage(token);
-    const model = getModelFromSettings();
+    const config = vscode.workspace.getConfiguration("claudeUsageBar");
+    const credPathOverride: string = config.get("credentialsPath") || "";
 
-    lastUsage = {
-      session: raw.five_hour ?? null,
-      weekly: raw.seven_day ?? null,
-      model,
-      fetchedAt: new Date(),
-    };
-    errorMessage = null;
-    updateStatusBar(lastUsage);
-    updateWebview(lastUsage);
-  } catch (e: unknown) {
-    const msg = e instanceof Error ? e.message : String(e);
-    errorMessage = `Usage fetch failed: ${msg}`;
-    updateStatusBar(lastUsage); // keep last known data
-    updateWebview(lastUsage);
+    const token = getToken(credPathOverride);
+
+    if (!token) {
+      errorMessage =
+        "No Claude Code credentials found. Make sure you're logged in (`claude login`).";
+      updateStatusBar(null);
+      updateWebview(null);
+      return;
+    }
+
+    try {
+      const raw = await fetchUsage(token);
+      const model = getModelFromSettings();
+
+      lastUsage = {
+        session: raw.five_hour ?? null,
+        weekly: raw.seven_day ?? null,
+        weeklyOpus: raw.seven_day_opus ?? null,
+        model,
+        fetchedAt: new Date(),
+      };
+      errorMessage = null;
+      updateStatusBar(lastUsage);
+      updateWebview(lastUsage);
+      maybeNotifyThreshold(lastUsage);
+    } catch (e: unknown) {
+      if (e instanceof UsageFetchError && e.statusCode === 401) {
+        errorMessage =
+          "Your Claude Code session has expired. Run `claude login` to re-authenticate.";
+      } else {
+        const msg = e instanceof Error ? e.message : String(e);
+        errorMessage = `Usage fetch failed: ${msg}`;
+      }
+      updateStatusBar(lastUsage); // keep last known data
+      updateWebview(lastUsage);
+    }
+  } finally {
+    isRefreshing = false;
+  }
+}
+
+function maybeNotifyThreshold(usage: ParsedUsage): void {
+  const { danger } = getThresholds();
+  const sessPct = usage.session ? usage.session.utilization : 0;
+  const weekPct = usage.weekly ? usage.weekly.utilization : 0;
+  const overDanger = sessPct >= danger || weekPct >= danger;
+
+  if (overDanger && !notifiedDanger) {
+    notifiedDanger = true;
+    vscode.window.showWarningMessage(
+      `Claude Code usage is at or above ${danger}% — ${
+        sessPct >= danger ? `5h session ${Math.round(sessPct)}%` : ""
+      }${sessPct >= danger && weekPct >= danger ? ", " : ""}${
+        weekPct >= danger ? `7d weekly ${Math.round(weekPct)}%` : ""
+      }`
+    );
+  } else if (!overDanger) {
+    notifiedDanger = false;
   }
 }
 
@@ -297,17 +362,25 @@ function updateStatusBar(usage: ParsedUsage | null): void {
 
   const sessPct = usage.session ? Math.round(usage.session.utilization) : null;
   const weekPct = usage.weekly ? Math.round(usage.weekly.utilization) : null;
+  const opusPct = usage.weeklyOpus
+    ? Math.round(usage.weeklyOpus.utilization)
+    : null;
   const sessLeft = usage.session ? formatTimeLeft(usage.session.resets_at) : "?";
   const weekLeft = usage.weekly ? formatTimeLeft(usage.weekly.resets_at) : "?";
+  const opusLeft = usage.weeklyOpus
+    ? formatTimeLeft(usage.weeklyOpus.resets_at)
+    : "?";
+
+  const { warn, danger } = getThresholds();
 
   // Colour based on highest pressure
-  const maxPct = Math.max(sessPct ?? 0, weekPct ?? 0);
-  if (maxPct >= 90) {
+  const maxPct = Math.max(sessPct ?? 0, weekPct ?? 0, opusPct ?? 0);
+  if (maxPct >= danger) {
     statusBarItem.color = new vscode.ThemeColor("statusBarItem.errorForeground");
     statusBarItem.backgroundColor = new vscode.ThemeColor(
       "statusBarItem.errorBackground"
     );
-  } else if (maxPct >= 70) {
+  } else if (maxPct >= warn) {
     statusBarItem.color = new vscode.ThemeColor(
       "statusBarItem.warningForeground"
     );
@@ -333,6 +406,9 @@ function updateStatusBar(usage: ParsedUsage | null): void {
       ``,
       `**5h session:** ${sessPct ?? "?"}% used · resets in ${sessLeft}`,
       `**7d weekly:** ${weekPct ?? "?"}% used · resets in ${weekLeft}`,
+      opusPct !== null
+        ? `**7d Opus:** ${opusPct}% used · resets in ${opusLeft}`
+        : "",
       ``,
       errorMessage ? `⚠️ _${errorMessage}_` : "",
       `_Fetched ${usage.fetchedAt.toLocaleTimeString()}_`,
@@ -352,29 +428,50 @@ function buildDashboardHtml(
 ): string {
   const sessPct = usage?.session ? Math.round(usage.session.utilization) : null;
   const weekPct = usage?.weekly ? Math.round(usage.weekly.utilization) : null;
+  const opusPct = usage?.weeklyOpus
+    ? Math.round(usage.weeklyOpus.utilization)
+    : null;
   const sessLeft = usage?.session
     ? formatTimeLeft(usage.session.resets_at)
     : "—";
   const weekLeft = usage?.weekly
     ? formatTimeLeft(usage.weekly.resets_at)
     : "—";
+  const opusLeft = usage?.weeklyOpus
+    ? formatTimeLeft(usage.weeklyOpus.resets_at)
+    : "—";
   const model = usage?.model ?? "Unknown";
   const fetched = usage?.fetchedAt.toLocaleTimeString() ?? "Never";
   const folder = workspaceName();
+  const { warn, danger } = getThresholds();
+  const nonce = crypto.randomBytes(16).toString("hex");
+
+  function tier(pct: number): string {
+    return pct >= danger ? "danger" : pct >= warn ? "warn" : pct >= 40 ? "mid" : "ok";
+  }
 
   function bar(pct: number | null): string {
     if (pct === null) {
       return `<div class="bar-track"><div class="bar-fill unknown"></div></div>`;
     }
-    const cls =
-      pct >= 90 ? "danger" : pct >= 70 ? "warn" : pct >= 40 ? "mid" : "ok";
-    return `<div class="bar-track"><div class="bar-fill ${cls}" style="width:${pct}%"></div></div>`;
+    return `<div class="bar-track"><div class="bar-fill ${tier(pct)}" style="width:${pct}%"></div></div>`;
   }
+
+  const opusCard =
+    opusPct !== null
+      ? `<div class="card">
+    <div class="card-label">7-Day Opus</div>
+    <div class="card-value ${tier(opusPct)}">${opusPct}%</div>
+    <div class="card-sub">Resets in ${opusLeft}</div>
+    ${bar(opusPct)}
+  </div>`
+      : "";
 
   return /* html */ `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Claude Code Usage</title>
 <style>
@@ -534,6 +631,7 @@ ${err ? `<div class="error-box">⚠️ ${err}</div>` : ""}
     <div class="card-sub">Resets in ${weekLeft}</div>
     ${bar(weekPct)}
   </div>
+  ${opusCard}
 </div>
 
 <div class="card">
@@ -560,18 +658,18 @@ ${err ? `<div class="error-box">⚠️ ${err}</div>` : ""}
 </div>
 
 <div style="margin-top:16px">
-  <button onclick="refresh()">↺ Refresh Now</button>
+  <button id="refresh-btn">↺ Refresh Now</button>
 </div>
 
 <div class="footer">
   Auto-refreshes every minute · Data via <code>api.anthropic.com/api/oauth/usage</code>
 </div>
 
-<script>
+<script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
-  function refresh() {
+  document.getElementById('refresh-btn').addEventListener('click', () => {
     vscode.postMessage({ command: 'refresh' });
-  }
+  });
   window.addEventListener('message', event => {
     if (event.data.command === 'reload') {
       location.reload();

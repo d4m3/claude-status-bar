@@ -59,6 +59,8 @@ Or in VS Code: **Extensions** → `···` menu → **Install from VSIX…**
 | `claudeUsageBar.refreshInterval` | `60` | Seconds between auto-refreshes (min 30) |
 | `claudeUsageBar.credentialsPath` | `""` | Override path to credentials JSON (blank = auto) |
 | `claudeUsageBar.showInStatusBar` | `true` | Toggle the status bar pill |
+| `claudeUsageBar.warnThreshold` | `70` | Usage % at which the bar turns yellow |
+| `claudeUsageBar.dangerThreshold` | `90` | Usage % at which the bar turns red and a one-time warning notification fires |
 
 ---
 
