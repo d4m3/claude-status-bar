@@ -20,10 +20,20 @@ interface WindowUsage {
   resets_at: string | null; // ISO timestamp
 }
 
+interface ExtraUsage {
+  is_enabled: boolean;
+  monthly_limit: number | null;
+  used_credits: number | null;
+  utilization: number | null;
+  currency: string | null;
+  decimal_places: number | null;
+}
+
 interface UsageResponse {
   five_hour?: WindowUsage | null;
   seven_day?: WindowUsage | null;
   seven_day_opus?: WindowUsage | null;
+  extra_usage?: ExtraUsage | null;
   [key: string]: unknown;
 }
 
@@ -31,6 +41,7 @@ interface ParsedUsage {
   session: WindowUsage | null;
   weekly: WindowUsage | null;
   weeklyOpus: WindowUsage | null;
+  monthly: ExtraUsage | null;
   model: string;
   fetchedAt: Date;
 }
@@ -118,41 +129,145 @@ function getToken(credPathOverride?: string): string | null {
   return null;
 }
 
-function getModelFromSettings(): string {
-  // Try ~/.claude/settings.json first
+function getPinnedModel(): string | null {
+  // A "model" field in settings/.claude.json only exists when the user has
+  // explicitly pinned a model override — most users have neither set.
   const settingsPath = path.join(os.homedir(), ".claude", "settings.json");
   try {
     const raw = fs.readFileSync(settingsPath, "utf8");
     const s = JSON.parse(raw);
     if (s?.model) {
-      return formatModelName(s.model);
+      return s.model;
     }
   } catch {}
 
-  // Try ~/.claude.json
   const legacyPath = path.join(os.homedir(), ".claude.json");
   try {
     const raw = fs.readFileSync(legacyPath, "utf8");
     const s = JSON.parse(raw);
     if (s?.model) {
-      return formatModelName(s.model);
+      return s.model;
     }
   } catch {}
+
+  return null;
+}
+
+function encodeProjectPath(absPath: string): string {
+  // Mirrors Claude Code's own project-directory encoding: every
+  // non-alphanumeric character (path separators, colons, etc.) becomes '-'.
+  return absPath.replace(/[^A-Za-z0-9]/g, "-");
+}
+
+function findLatestSessionFile(): string | null {
+  const projectsDir = path.join(os.homedir(), ".claude", "projects");
+
+  const candidateDirs: string[] = [];
+  const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  if (folder) {
+    candidateDirs.push(path.join(projectsDir, encodeProjectPath(folder)));
+  }
+
+  let allDirs: string[] = [];
+  try {
+    allDirs = fs
+      .readdirSync(projectsDir)
+      .map((d) => path.join(projectsDir, d));
+  } catch {
+    return null;
+  }
+  for (const dir of allDirs) {
+    if (!candidateDirs.includes(dir)) {
+      candidateDirs.push(dir);
+    }
+  }
+
+  let bestFile: string | null = null;
+  let bestMtime = 0;
+  for (const dir of candidateDirs) {
+    let files: string[];
+    try {
+      files = fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl"));
+    } catch {
+      continue;
+    }
+    for (const f of files) {
+      const full = path.join(dir, f);
+      try {
+        const mtime = fs.statSync(full).mtimeMs;
+        if (mtime > bestMtime) {
+          bestMtime = mtime;
+          bestFile = full;
+        }
+      } catch {}
+    }
+    // The workspace-scoped directory (if it exists) is the best signal for
+    // "the model in use here" — prefer it over a newer file in another project.
+    if (dir === candidateDirs[0] && bestFile) {
+      return bestFile;
+    }
+  }
+  return bestFile;
+}
+
+function extractLastModelFromTranscript(filePath: string): string | null {
+  try {
+    const size = fs.statSync(filePath).size;
+    const readSize = Math.min(size, 200_000);
+    const fd = fs.openSync(filePath, "r");
+    const buffer = Buffer.alloc(readSize);
+    fs.readSync(fd, buffer, 0, readSize, size - readSize);
+    fs.closeSync(fd);
+
+    const lines = buffer.toString("utf8").split("\n");
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i].trim();
+      if (!line) {
+        continue;
+      }
+      try {
+        const entry = JSON.parse(line);
+        const model = entry?.message?.model;
+        if (typeof model === "string" && model) {
+          return model;
+        }
+      } catch {
+        // Likely a truncated line at the start of our read window; skip it.
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function getCurrentModel(): string {
+  const pinned = getPinnedModel();
+  if (pinned) {
+    return formatModelName(pinned);
+  }
+
+  const sessionFile = findLatestSessionFile();
+  if (sessionFile) {
+    const model = extractLastModelFromTranscript(sessionFile);
+    if (model) {
+      return formatModelName(model);
+    }
+  }
 
   return "Claude";
 }
 
 function formatModelName(raw: string): string {
   // e.g. "claude-opus-4-7-20260401" → "Opus 4.7"
-  // e.g. "claude-sonnet-4-5-20260401" → "Sonnet 4.5"
-  const m = raw.match(/claude-(opus|sonnet|haiku)-(\d+)-?(\d*)/i);
+  // e.g. "claude-sonnet-5" → "Sonnet 5"
+  // e.g. "claude-fable-5-1" → "Fable 5.1"
+  const m = raw.match(/claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d+))?/i);
   if (m) {
     const tier = m[1].charAt(0).toUpperCase() + m[1].slice(1);
     const major = m[2];
-    const minor = m[3] || "0";
-    return `${tier} ${major}.${minor}`;
+    const minor = m[3];
+    return minor ? `${tier} ${major}.${minor}` : `${tier} ${major}`;
   }
-  // Fallback: strip prefix
+  // Fallback: strip prefix and any trailing date stamp
   return raw.replace(/^claude-/, "").replace(/-\d{8}$/, "");
 }
 
@@ -229,6 +344,21 @@ function formatTimeLeft(isoTimestamp: string | null): string {
   return `${minutes}m`;
 }
 
+function formatMonthlySpend(monthly: ExtraUsage | null | undefined): string {
+  if (
+    !monthly ||
+    monthly.used_credits === null ||
+    monthly.monthly_limit === null
+  ) {
+    return "";
+  }
+  const places = monthly.decimal_places ?? 2;
+  const used = monthly.used_credits / Math.pow(10, places);
+  const limit = monthly.monthly_limit / Math.pow(10, places);
+  const currency = monthly.currency ?? "";
+  return `${used.toFixed(places)}/${limit.toFixed(places)} ${currency}`.trim();
+}
+
 function getBarChar(pct: number): string {
   if (pct >= 90) {
     return "▓";
@@ -295,12 +425,13 @@ async function refresh(context: vscode.ExtensionContext): Promise<void> {
 
     try {
       const raw = await fetchUsage(token);
-      const model = getModelFromSettings();
+      const model = getCurrentModel();
 
       lastUsage = {
         session: raw.five_hour ?? null,
         weekly: raw.seven_day ?? null,
         weeklyOpus: raw.seven_day_opus ?? null,
+        monthly: raw.extra_usage?.is_enabled ? raw.extra_usage : null,
         model,
         fetchedAt: new Date(),
       };
@@ -326,20 +457,27 @@ async function refresh(context: vscode.ExtensionContext): Promise<void> {
 
 function maybeNotifyThreshold(usage: ParsedUsage): void {
   const { danger } = getThresholds();
-  const sessPct = usage.session ? usage.session.utilization : 0;
-  const weekPct = usage.weekly ? usage.weekly.utilization : 0;
-  const overDanger = sessPct >= danger || weekPct >= danger;
+  const parts: string[] = [];
+  if (usage.session && usage.session.utilization >= danger) {
+    parts.push(`5h session ${Math.round(usage.session.utilization)}%`);
+  }
+  if (usage.weekly && usage.weekly.utilization >= danger) {
+    parts.push(`7d weekly ${Math.round(usage.weekly.utilization)}%`);
+  }
+  if (
+    usage.monthly?.utilization !== null &&
+    usage.monthly?.utilization !== undefined &&
+    usage.monthly.utilization >= danger
+  ) {
+    parts.push(`monthly overage ${Math.round(usage.monthly.utilization)}%`);
+  }
 
-  if (overDanger && !notifiedDanger) {
+  if (parts.length > 0 && !notifiedDanger) {
     notifiedDanger = true;
     vscode.window.showWarningMessage(
-      `Claude Code usage is at or above ${danger}% — ${
-        sessPct >= danger ? `5h session ${Math.round(sessPct)}%` : ""
-      }${sessPct >= danger && weekPct >= danger ? ", " : ""}${
-        weekPct >= danger ? `7d weekly ${Math.round(weekPct)}%` : ""
-      }`
+      `Claude Code usage is at or above ${danger}% — ${parts.join(", ")}`
     );
-  } else if (!overDanger) {
+  } else if (parts.length === 0) {
     notifiedDanger = false;
   }
 }
@@ -365,6 +503,10 @@ function updateStatusBar(usage: ParsedUsage | null): void {
   const opusPct = usage.weeklyOpus
     ? Math.round(usage.weeklyOpus.utilization)
     : null;
+  const monthlyPct =
+    usage.monthly?.utilization !== null && usage.monthly?.utilization !== undefined
+      ? Math.round(usage.monthly.utilization)
+      : null;
   const sessLeft = usage.session ? formatTimeLeft(usage.session.resets_at) : "?";
   const weekLeft = usage.weekly ? formatTimeLeft(usage.weekly.resets_at) : "?";
   const opusLeft = usage.weeklyOpus
@@ -374,7 +516,12 @@ function updateStatusBar(usage: ParsedUsage | null): void {
   const { warn, danger } = getThresholds();
 
   // Colour based on highest pressure
-  const maxPct = Math.max(sessPct ?? 0, weekPct ?? 0, opusPct ?? 0);
+  const maxPct = Math.max(
+    sessPct ?? 0,
+    weekPct ?? 0,
+    opusPct ?? 0,
+    monthlyPct ?? 0
+  );
   if (maxPct >= danger) {
     statusBarItem.color = new vscode.ThemeColor("statusBarItem.errorForeground");
     statusBarItem.backgroundColor = new vscode.ThemeColor(
@@ -394,8 +541,18 @@ function updateStatusBar(usage: ParsedUsage | null): void {
 
   const sessBar = sessPct !== null ? `${getBarChar(sessPct)}${sessPct}%` : "?";
   const weekBar = weekPct !== null ? `${getBarChar(weekPct)}${weekPct}%` : "?";
+  const monthlyBar =
+    monthlyPct !== null ? `  📅:${getBarChar(monthlyPct)}${monthlyPct}%` : "";
 
-  statusBarItem.text = `$(sparkle) ${usage.model}  5h:${sessBar}  7d:${weekBar}  📁${workspaceName()}`;
+  statusBarItem.text = `$(sparkle) ${usage.model}  5h:${sessBar}  7d:${weekBar}${monthlyBar}  📁${workspaceName()}`;
+
+  const monthlySpend = formatMonthlySpend(usage.monthly);
+  const monthlyLine =
+    monthlyPct !== null
+      ? `**Monthly overage:** ${monthlyPct}% used${
+          monthlySpend ? ` (${monthlySpend})` : ""
+        }`
+      : "";
 
   statusBarItem.tooltip = new vscode.MarkdownString(
     [
@@ -409,6 +566,7 @@ function updateStatusBar(usage: ParsedUsage | null): void {
       opusPct !== null
         ? `**7d Opus:** ${opusPct}% used · resets in ${opusLeft}`
         : "",
+      monthlyLine,
       ``,
       errorMessage ? `⚠️ _${errorMessage}_` : "",
       `_Fetched ${usage.fetchedAt.toLocaleTimeString()}_`,
@@ -440,6 +598,12 @@ function buildDashboardHtml(
   const opusLeft = usage?.weeklyOpus
     ? formatTimeLeft(usage.weeklyOpus.resets_at)
     : "—";
+  const monthlyPct =
+    usage?.monthly?.utilization !== null &&
+    usage?.monthly?.utilization !== undefined
+      ? Math.round(usage.monthly.utilization)
+      : null;
+  const monthlySpend = formatMonthlySpend(usage?.monthly);
   const model = usage?.model ?? "Unknown";
   const fetched = usage?.fetchedAt.toLocaleTimeString() ?? "Never";
   const folder = workspaceName();
@@ -464,6 +628,16 @@ function buildDashboardHtml(
     <div class="card-value ${tier(opusPct)}">${opusPct}%</div>
     <div class="card-sub">Resets in ${opusLeft}</div>
     ${bar(opusPct)}
+  </div>`
+      : "";
+
+  const monthlyCard =
+    monthlyPct !== null
+      ? `<div class="card">
+    <div class="card-label">Monthly Overage</div>
+    <div class="card-value ${tier(monthlyPct)}">${monthlyPct}%</div>
+    <div class="card-sub">${monthlySpend || "Extra usage spend"}</div>
+    ${bar(monthlyPct)}
   </div>`
       : "";
 
@@ -632,6 +806,7 @@ ${err ? `<div class="error-box">⚠️ ${err}</div>` : ""}
     ${bar(weekPct)}
   </div>
   ${opusCard}
+  ${monthlyCard}
 </div>
 
 <div class="card">

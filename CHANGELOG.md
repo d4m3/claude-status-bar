@@ -9,6 +9,8 @@
 - Guard against overlapping refreshes if a slow fetch is still in flight when the next interval or config change fires.
 - Added a Content-Security-Policy to the dashboard webview and removed the inline `onclick` handler.
 - Replaced the extension icon with a battery/fuel-gauge design.
+- Fixed model detection: most users never set a `model` override, so the status bar previously always showed the generic "Claude" fallback. It now reads the last model actually used from the current session's transcript under `~/.claude/projects/` when no override is pinned.
+- Added a Monthly Overage gauge (from `extra_usage`) alongside the 5h/7d windows, shown only when your plan has pay-as-you-go extra usage enabled.
 
 ## 1.0.0
 

@@ -46,7 +46,7 @@ Or in VS Code: **Extensions** → `···` menu → **Install from VSIX…**
 
 2. **Usage fetch** — calls `GET https://api.anthropic.com/api/oauth/usage` with the `oauth-2025-04-20` beta header (same endpoint Claude Code's own status bar uses).
 
-3. **Model detection** — reads `~/.claude/settings.json` or `~/.claude.json` to display the active model name.
+3. **Model detection** — uses a pinned `model` override in `~/.claude/settings.json`/`~/.claude.json` if set, otherwise reads the last model used from your most recent session transcript under `~/.claude/projects/`.
 
 4. **Auto-refresh** — every 60 seconds by default (configurable).
 
@@ -101,3 +101,4 @@ Or in VS Code: **Extensions** → `···` menu → **Install from VSIX…**
 - This uses the **undocumented** `api.anthropic.com/api/oauth/usage` endpoint that Claude Code itself uses. Anthropic has not officially stabilized this endpoint — see [Issue #21943](https://github.com/anthropics/claude-code/issues/21943) for the open feature request to expose usage data officially.
 - **Programmatic access to usage data is a known gap** — multiple open issues exist requesting a stable `claude usage` CLI command. This extension is a workaround until that ships.
 - Works with **Claude Pro and Claude Max** subscriptions. API-key-only users won't have session/weekly quota data.
+- The **Monthly Overage** gauge only appears if your plan has pay-as-you-go "extra usage" enabled — it tracks spend against your monthly overage cap, not a rolling 30-day quota (Anthropic doesn't expose one; only 5-hour and 7-day windows exist).
